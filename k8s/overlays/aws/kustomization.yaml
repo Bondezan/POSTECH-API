@@ -5,6 +5,8 @@ resources:
   - ../../base
 patches:
   - path: rds-config-patch.yaml
+  - path: deployment-patch.yaml
+  - path: service-patch.yaml
 images:
   - name: postech-api
     newName: ghcr.io/gordgabriel/postech

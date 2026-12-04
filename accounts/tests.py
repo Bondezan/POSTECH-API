@@ -1,4 +1,7 @@
+from io import StringIO
+
 from django.contrib.auth.models import AnonymousUser
+from django.core.management import call_command
 from django.urls import reverse
 from rest_framework import status
 from rest_framework.test import APIRequestFactory, APITestCase
@@ -65,6 +68,16 @@ class HealthCheckTests(APITestCase):
         response = self.client.get('/api/health/')
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(response.data['status'], 'ok')
+
+
+class SeedUsersCommandTests(APITestCase):
+    def test_seed_command_does_not_print_the_password(self):
+        senha = 'senha-de-teste-nao-exibir'
+        output = StringIO()
+
+        call_command('seed_users', '--senha', senha, stdout=output)
+
+        self.assertNotIn(senha, output.getvalue())
 
 
 class UserRegistrationTests(APITestCase):

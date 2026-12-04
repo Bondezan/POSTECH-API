@@ -39,6 +39,7 @@ jobs:
           AWS_REGION: ${{ secrets.AWS_REGION }}
           EXPECTED_AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
           EKS_ADMIN_CIDR_JSON: ${{ secrets.EKS_ADMIN_CIDR_JSON }}
+          POSTECH_DEMO_PASSWORD: ${{ secrets.POSTECH_DEMO_PASSWORD }}
         run: |
           set -euo pipefail
           test -n "$EXPECTED_AWS_ACCOUNT_ID"
@@ -47,6 +48,11 @@ jobs:
           test -n "$AWS_SECRET_ACCESS_KEY"
           test -n "$AWS_SESSION_TOKEN"
           test -n "$EKS_ADMIN_CIDR_JSON"
+          test -n "$POSTECH_DEMO_PASSWORD"
+          if [ "${#POSTECH_DEMO_PASSWORD}" -lt 24 ]; then
+            echo "::error::POSTECH_DEMO_PASSWORD must contain at least 24 characters."
+            exit 1
+          fi
           jq -e 'type == "array" and length > 0 and all(.[]; type == "string" and test("^([0-9]{1,3}\\.){3}[0-9]{1,3}/([0-9]|[12][0-9]|3[0-2])$") and . != "0.0.0.0/0")' \
             <<< "$EKS_ADMIN_CIDR_JSON" > /dev/null
           echo "AWS_REGION=$AWS_REGION" >> "$GITHUB_ENV"
@@ -227,3 +233,140 @@ jobs:
         run: |
           terraform plan -input=false -out=tfplan
           terraform apply -input=false -auto-approve tfplan
+
+      - name: Set up kubectl
+        uses: azure/setup-kubectl@v4
+        with:
+          version: v1.34.0
+
+      - name: Connect to EKS and wait for worker nodes
+        run: |
+          set -euo pipefail
+          cluster_name="$(terraform -chdir=infra/terraform/environments/aws-k8s output -raw cluster_name)"
+          aws eks update-kubeconfig --region "$AWS_REGION" --name "$cluster_name"
+          kubectl wait --for=condition=Ready nodes --all --timeout=10m
+
+      - name: Prepare database configuration and application secrets
+        env:
+          POSTECH_DEMO_PASSWORD: ${{ secrets.POSTECH_DEMO_PASSWORD }}
+        run: |
+          set -euo pipefail
+          export POSTECH_DB_HOST="$(terraform -chdir=infra/terraform/environments/aws-k8s output -raw database_address)"
+          export POSTECH_DB_USER="$(terraform -chdir=infra/terraform/environments/aws-k8s output -raw database_username)"
+          secret_arn="$(terraform -chdir=infra/terraform/environments/aws-k8s output -raw database_master_secret_arn)"
+          export POSTECH_DB_PASSWORD="$(aws secretsmanager get-secret-value \
+            --secret-id "$secret_arn" \
+            --query SecretString \
+            --output text | jq -r '.password')"
+          existing_secret="$(kubectl get secret postech-secrets -n postech -o json 2>/dev/null || true)"
+          export POSTECH_DJANGO_SECRET_KEY="$(jq -r '.data.SECRET_KEY // empty | @base64d' <<< "$existing_secret")"
+          export POSTECH_WEBHOOK_TOKEN="$(jq -r '.data.WEBHOOK_TOKEN // empty | @base64d' <<< "$existing_secret")"
+          if [ -z "$POSTECH_DJANGO_SECRET_KEY" ]; then
+            export POSTECH_DJANGO_SECRET_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
+          fi
+          if [ -z "$POSTECH_WEBHOOK_TOKEN" ]; then
+            export POSTECH_WEBHOOK_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+          fi
+
+          for value in "$POSTECH_DB_PASSWORD" "$POSTECH_DEMO_PASSWORD" "$POSTECH_DJANGO_SECRET_KEY" "$POSTECH_WEBHOOK_TOKEN"; do
+            echo "::add-mask::$value"
+          done
+
+          echo "POSTECH_DB_HOST=$POSTECH_DB_HOST" >> "$GITHUB_ENV"
+          echo "POSTECH_DB_USER=$POSTECH_DB_USER" >> "$GITHUB_ENV"
+          echo "POSTECH_DB_PASSWORD=$POSTECH_DB_PASSWORD" >> "$GITHUB_ENV"
+          echo "POSTECH_DJANGO_SECRET_KEY=$POSTECH_DJANGO_SECRET_KEY" >> "$GITHUB_ENV"
+          echo "POSTECH_WEBHOOK_TOKEN=$POSTECH_WEBHOOK_TOKEN" >> "$GITHUB_ENV"
+
+      - name: Create namespace and Kubernetes secret
+        env:
+          POSTECH_DEMO_PASSWORD: ${{ secrets.POSTECH_DEMO_PASSWORD }}
+        run: |
+          set -euo pipefail
+          secret_file="$RUNNER_TEMP/postech-secrets.json"
+          trap 'rm -f "$secret_file"' EXIT
+          python - <<'PY'
+          import base64
+          import json
+          import os
+          from pathlib import Path
+
+          values = {
+              "SECRET_KEY": os.environ["POSTECH_DJANGO_SECRET_KEY"],
+              "DB_PASSWORD": os.environ["POSTECH_DB_PASSWORD"],
+              "WEBHOOK_TOKEN": os.environ["POSTECH_WEBHOOK_TOKEN"],
+              "DEMO_USER_PASSWORD": os.environ["POSTECH_DEMO_PASSWORD"],
+          }
+          secret = {
+              "apiVersion": "v1",
+              "kind": "Secret",
+              "metadata": {"name": "postech-secrets", "namespace": "postech"},
+              "type": "Opaque",
+              "data": {
+                  key: base64.b64encode(value.encode()).decode()
+                  for key, value in values.items()
+              },
+          }
+          Path(os.environ["RUNNER_TEMP"], "postech-secrets.json").write_text(
+              json.dumps(secret),
+              encoding="utf-8",
+          )
+          PY
+          kubectl create namespace postech --dry-run=client -o yaml | kubectl apply -f -
+          kubectl apply -f "$secret_file"
+
+      - name: Check that the GHCR image is publicly pullable
+        run: |
+          set -euo pipefail
+          image_tag="$(sed -n 's/^    newTag: //p' k8s/overlays/aws/kustomization.yaml)"
+          image="ghcr.io/gordgabriel/postech:$image_tag"
+          if ! docker manifest inspect "$image" >/dev/null 2>&1; then
+            echo "::error::Cannot pull $image anonymously. Publish the GHCR package as public and verify this image tag exists."
+            exit 1
+          fi
+
+      - name: Render RDS endpoint and apply AWS manifests
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os
+          from pathlib import Path
+
+          path = Path("k8s/overlays/aws/rds-config-patch.yaml")
+          content = path.read_text(encoding="utf-8")
+          replacements = {
+              "REPLACE_WITH_TERRAFORM_DATABASE_ADDRESS": os.environ["POSTECH_DB_HOST"],
+              "REPLACE_WITH_TERRAFORM_DATABASE_USERNAME": os.environ["POSTECH_DB_USER"],
+          }
+          for placeholder, value in replacements.items():
+              if placeholder not in content:
+                  raise SystemExit(f"Expected placeholder not found: {placeholder}")
+              content = content.replace(placeholder, value)
+          path.write_text(content, encoding="utf-8")
+          PY
+          kubectl apply -k k8s/overlays/aws
+          kubectl rollout restart deployment/postech-api -n postech
+          kubectl rollout status deployment/postech-api -n postech --timeout=10m
+
+      - name: Publish API URL
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 60); do
+            hostname="$(kubectl get service postech-api -n postech -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')"
+            address="$(kubectl get service postech-api -n postech -o jsonpath='{.status.loadBalancer.ingress[0].ip}')"
+            endpoint="${hostname:-$address}"
+            if [ -n "$endpoint" ]; then
+              url="http://$endpoint:8000/api/docs/"
+              {
+                echo "## Public API endpoint"
+                echo ""
+                echo "- Swagger UI (HTTP, demo only): $url"
+              } >> "$GITHUB_STEP_SUMMARY"
+              echo "Public API endpoint: $url"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::The Service did not receive a public load balancer address within 10 minutes."
+          kubectl describe service postech-api -n postech
+          exit 1

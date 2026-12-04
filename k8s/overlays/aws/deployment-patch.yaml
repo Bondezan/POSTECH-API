@@ -1,0 +1,21 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postech-api
+spec:
+  template:
+    spec:
+      containers:
+        - name: api
+          args:
+            - >-
+              python manage.py migrate --noinput &&
+              python manage.py seed_users --senha "$DEMO_USER_PASSWORD" &&
+              python manage.py seed_demo &&
+              exec gunicorn So_PosTech.wsgi:application --bind 0.0.0.0:8000 --workers 3 --timeout 60
+          env:
+            - name: DEMO_USER_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postech-secrets
+                  key: DEMO_USER_PASSWORD
