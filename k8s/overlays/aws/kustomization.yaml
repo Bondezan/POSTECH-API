@@ -10,4 +10,4 @@ patches:
 images:
   - name: postech-api
     newName: ghcr.io/gordgabriel/postech
-    newTag: 1608044a12f53d271c7cf7b64a80ca5cdd8e77ab
+    newTag: 2d8aa1ee44a5bd9d63a0bcc4e4887cd440dcc976
