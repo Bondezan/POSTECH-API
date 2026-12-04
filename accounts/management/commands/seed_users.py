@@ -67,5 +67,5 @@ class Command(BaseCommand):
             self.stdout.write(f'{acao} usuário: {username} ({papel})')
 
         self.stdout.write(self.style.SUCCESS(
-            f'\nSeed de usuários concluído: {len(USUARIOS)} papéis, senha "{senha}".',
+            f'\nSeed de usuários concluído: {len(USUARIOS)} papéis.',
         ))

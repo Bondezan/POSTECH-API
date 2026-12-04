@@ -92,7 +92,9 @@ Após a criação, use o comando exibido em `terraform output -raw configure_kub
 
 ## Conectar a API ao RDS
 
-Faça estes passos no diretório `infra/terraform/environments/aws-k8s`, após criar a infraestrutura e configurar `kubectl` para o EKS:
+No fluxo AWS Academy descrito abaixo, a opção `apply` busca as saídas do RDS, cria o Kubernetes Secret e aplica os manifestos AWS diretamente ao EKS. Para isso, cadastre também o secret `POSTECH_DEMO_PASSWORD` e torne a imagem GHCR pública. A URL do Swagger aparece no resumo do job.
+
+Os passos manuais seguintes são uma alternativa se preferir configurar o cluster localmente; nesse caso, execute-os no diretório `infra/terraform/environments/aws-k8s`, após criar a infraestrutura e configurar `kubectl` para o EKS:
 
 1. Obtenha o endpoint e o usuário do banco:
 
@@ -109,13 +111,15 @@ Faça estes passos no diretório `infra/terraform/environments/aws-k8s`, após c
 	$rdsCredentials = aws secretsmanager get-secret-value --secret-id $secretArn --query SecretString --output text | ConvertFrom-Json
 	$djangoSecret = python -c "from django.core.management.utils import get_random_secret_key; print(get_random_secret_key())"
 	$webhookToken = python -c "import secrets; print(secrets.token_urlsafe(32))"
+	$demoPassword = python -c "import secrets; print(secrets.token_urlsafe(32))"
 	kubectl create namespace postech --dry-run=client -o yaml | kubectl apply -f -
 	kubectl create secret generic postech-secrets -n postech `
 	  --from-literal=SECRET_KEY=$djangoSecret `
 	  --from-literal=DB_PASSWORD=$rdsCredentials.password `
 	  --from-literal=WEBHOOK_TOKEN=$webhookToken `
+	  --from-literal=DEMO_USER_PASSWORD=$demoPassword `
 	  --dry-run=client -o yaml | kubectl apply -f -
-	Remove-Variable rdsCredentials, djangoSecret, webhookToken, secretArn
+	Remove-Variable rdsCredentials, djangoSecret, webhookToken, demoPassword, secretArn
 	```
 
 4. Se Argo CD ainda não estiver instalado no EKS, instale-o conforme o procedimento da documentação oficial. Depois aplique `kubectl apply -f k8s/argocd/application-aws.yaml` para apontar a Application `postech-api` para `k8s/overlays/aws`.
@@ -150,13 +154,17 @@ Como o reset do AWS Academy apaga também IAM, S3 e state, não há uma role OID
    | `AWS_ACCOUNT_ID` | ID de 12 dígitos da conta indicada no Learner Lab |
    | `AWS_REGION` | `us-east-1` (ou uma região permitida pelo laboratório) |
    | `EKS_ADMIN_CIDR_JSON` | `["SEU_IP_PUBLICO/32"]` |
+   | `POSTECH_DEMO_PASSWORD` | Senha aleatória forte, com pelo menos 24 caracteres, para as contas descartáveis de demonstração |
 
-   O workflow aceita esses três valores como secrets também; não é necessário cadastrá-los em Variables. `AWS_ACCOUNT_ID` é uma proteção contra executar com as credenciais da conta errada. Ao mudar de conta, atualize-o junto com os três secrets de credenciais. O CIDR restringe o endpoint público do EKS; use somente IPs confiáveis, nunca `0.0.0.0/0`.
+   O workflow aceita esses valores como secrets; não é necessário cadastrá-los em Variables. `AWS_ACCOUNT_ID` é uma proteção contra executar com as credenciais da conta errada. Ao mudar de conta, atualize-o junto com os três secrets de credenciais. O CIDR restringe o endpoint público do EKS; use somente IPs confiáveis, nunca `0.0.0.0/0`.
 4. Em **Settings → Environments**, crie `aws-lab` e configure reviewers obrigatórios. Esse ambiente protege a etapa `apply`.
-5. Na primeira execução, vá a **Actions → Terraform AWS (EKS + RDS) → Run workflow**, escolha `plan` e branch `main`. O workflow verifica se as credenciais correspondem a `AWS_ACCOUNT_ID`, cria um bucket com nome `postech-tfstate-<AWS_ACCOUNT_ID>-<AWS_REGION>` se ele ainda não existir, ativa versionamento/criptografia/bloqueio de acesso público e executa Terraform. Depois confira o plano e os custos; execute novamente com `apply` para aprovar e criar EKS/RDS.
+5. Publique a imagem do container em **GitHub → Packages → `postech` → Package settings → Change visibility → Public**. O cluster precisa baixar a imagem anonimamente; o workflow verifica isso antes de aplicar os manifestos.
+6. Vá a **Actions → Terraform AWS (EKS + RDS) → Run workflow**, escolha `plan` e branch `main`. O workflow verifica as credenciais, cria o bucket S3 do state se necessário e executa o plano. Confira os recursos e custos antes de iniciar outra execução com `apply`. Após aprovação no environment `aws-lab`, o `apply` provisiona/atualiza a infraestrutura, conecta ao EKS, cria o Secret da aplicação a partir do RDS e aplica os manifestos, inclusive um Service `LoadBalancer` público.
+
+O workflow gera uma URL HTTP temporária para `/api/docs/` no resumo do job. O AWS cloud provider provisiona um Classic Load Balancer; enquanto ele existir, pode gerar cobranças. A aplicação está deliberadamente sem TLS para a demonstração: todo o tráfego, inclusive senhas de login e tokens JWT, pode ser observado na rede. Use somente dados e senhas descartáveis, nunca dados reais. O secret `POSTECH_DEMO_PASSWORD` é aplicado às contas seed (`atendente`, `mecanico`, `estoquista`, `admin` e `cliente`); mantenha-o aleatório e nunca o reutilize. O comando de seed não registra mais essa senha nos logs.
 
 O nome do bucket e a chave do state são calculados/definidos pelo workflow; não precisam de GitHub Variable. Se o reset apagar o bucket e o state, a próxima execução começa novamente sem state. O workflow espera que os recursos da execução anterior também tenham sido apagados; não use um state novo para gerenciar recursos antigos que ainda existam.
 
-O AWS Academy pode restringir IAM, `iam:PassRole`, EKS, VPC ou RDS. Neste ambiente, o Terraform referencia a role preexistente `LabRole` para o control plane e os nós, sem tentar criá-la nem anexar policies. Ela precisa confiar em `eks.amazonaws.com` e `ec2.amazonaws.com` e ter permissões equivalentes a `AmazonEKSClusterPolicy`, `AmazonEKSWorkerNodePolicy`, `AmazonEKS_CNI_Policy` e `AmazonEC2ContainerRegistryReadOnly`. O principal temporário do Learner Lab também precisa poder passar essa role para EKS/EC2. Se algum requisito não estiver permitido, o workflow falhará com `AccessDenied`; o administrador do laboratório precisa habilitar o serviço/permissão ou será necessário escolher uma arquitetura permitida. EKS e RDS podem consumir o saldo do laboratório rapidamente e podem demorar para provisionar.
+O AWS Academy pode restringir IAM, `iam:PassRole`, EKS, VPC, RDS ou Elastic Load Balancing. Neste ambiente, o Terraform referencia a role preexistente `LabRole` para o control plane e os nós, sem tentar criá-la nem anexar policies. Ela precisa confiar em `eks.amazonaws.com` e `ec2.amazonaws.com` e ter permissões equivalentes a `AmazonEKSClusterPolicy`, `AmazonEKSWorkerNodePolicy`, `AmazonEKS_CNI_Policy` e `AmazonEC2ContainerRegistryReadOnly`. O principal temporário do Learner Lab também precisa poder passar essa role para EKS/EC2 e provisionar o load balancer. Se algum requisito não estiver permitido, o workflow falhará com `AccessDenied`; o administrador do laboratório precisa habilitar o serviço/permissão ou será necessário escolher uma arquitetura permitida. EKS, EC2, RDS e o load balancer podem consumir o saldo do laboratório rapidamente e podem demorar para provisionar.
 
-Esse workflow provisiona infraestrutura EKS/RDS; ele não instala Argo CD nem cria o Secret Kubernetes da aplicação. O passo a passo existente acima continua necessário para conectar e publicar a aplicação no cluster. Não envie arquivos `.tfstate`, planos Terraform ou credenciais para o Git.
+Esse workflow aplica a versão AWS diretamente com `kubectl`; ele não instala Argo CD. Atualizações futuras de imagem feitas pelo CI/GitOps não serão sincronizadas automaticamente no EKS até que Argo CD ou outro fluxo de deploy contínuo seja configurado. Não envie arquivos `.tfstate`, planos Terraform ou credenciais para o Git.
