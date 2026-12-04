@@ -6,4 +6,4 @@ resources:
 images:
   - name: postech-api
     newName: ghcr.io/gordgabriel/postech
-    newTag: bc5f8871f3ed40d36bc3034dec9719b02522627b
+    newTag: 113c27fa99db66fc1fb9d601fd1926569476cdbf
