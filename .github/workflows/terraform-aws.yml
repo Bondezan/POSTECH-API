@@ -10,7 +10,13 @@ on:
         options:
           - plan
           - apply
+          - recreate
         default: plan
+      confirm_recreate:
+        description: "For recreate only, type DESTROY to confirm deleting the AWS resources and RDS data"
+        required: false
+        type: string
+        default: "NO"
 
 permissions:
   contents: read
@@ -43,8 +49,14 @@ jobs:
           EXPECTED_AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
           EKS_ADMIN_CIDR_JSON: ${{ secrets.EKS_ADMIN_CIDR_JSON }}
           POSTECH_DEMO_PASSWORD: ${{ secrets.POSTECH_DEMO_PASSWORD }}
+          OPERATION: ${{ inputs.operation }}
+          CONFIRM_RECREATE: ${{ inputs.confirm_recreate }}
         run: |
           set -euo pipefail
+          if [ "$OPERATION" = "recreate" ] && [ "$CONFIRM_RECREATE" != "DESTROY" ]; then
+            echo "::error::For recreate, set confirm_recreate to exactly DESTROY."
+            exit 1
+          fi
           test -n "$EXPECTED_AWS_ACCOUNT_ID"
           test -n "$AWS_REGION"
           test -n "$AWS_ACCESS_KEY_ID"
@@ -221,7 +233,7 @@ jobs:
 
   apply:
     name: Apply AWS infrastructure
-    if: ${{ inputs.operation == 'apply' }}
+    if: ${{ inputs.operation == 'apply' || inputs.operation == 'recreate' }}
     needs: plan
     runs-on: ubuntu-latest
     environment: aws-lab
@@ -314,16 +326,70 @@ jobs:
             -backend-config="encrypt=true" \
             -backend-config="use_lockfile=true"
 
+      - name: Set up kubectl
+        uses: azure/setup-kubectl@v4
+        with:
+          version: v1.34.0
+
+      - name: Remove application namespace before recreation
+        if: ${{ inputs.operation == 'recreate' }}
+        run: |
+          set -euo pipefail
+          cluster_name="postech-dev"
+          cluster_error="$RUNNER_TEMP/eks-describe-error.txt"
+          if aws eks describe-cluster \
+            --region "$AWS_REGION" \
+            --name "$cluster_name" \
+            --query 'cluster.name' \
+            --output text >/dev/null 2>"$cluster_error"; then
+            aws eks update-kubeconfig --region "$AWS_REGION" --name "$cluster_name"
+            kubectl delete namespace postech \
+              --ignore-not-found=true \
+              --wait=true \
+              --timeout=10m
+          elif grep -q 'ResourceNotFoundException' "$cluster_error"; then
+            echo "EKS cluster $cluster_name does not exist; skipping Kubernetes cleanup."
+          else
+            cat "$cluster_error" >&2
+            exit 1
+          fi
+
+      - name: Import existing RDS instance before destructive recreation
+        if: ${{ inputs.operation == 'recreate' }}
+        working-directory: infra/terraform/environments/aws-k8s
+        run: |
+          set -euo pipefail
+          db_identifier="postech-dev-postgres"
+          if terraform state list | grep -Fxq 'aws_db_instance.main'; then
+            echo "RDS instance is already tracked by Terraform."
+            exit 0
+          fi
+
+          db_error="$RUNNER_TEMP/rds-describe-error.txt"
+          if aws rds describe-db-instances \
+            --region "$AWS_REGION" \
+            --db-instance-identifier "$db_identifier" \
+            --query 'DBInstances[0].DBInstanceIdentifier' \
+            --output text >/dev/null 2>"$db_error"; then
+            echo "Importing existing RDS instance $db_identifier so Terraform can delete it."
+            terraform import -input=false aws_db_instance.main "$db_identifier"
+          elif grep -q 'DBInstanceNotFound' "$db_error"; then
+            echo "RDS instance $db_identifier does not exist; skipping import."
+          else
+            cat "$db_error" >&2
+            exit 1
+          fi
+
+      - name: Destroy existing Terraform-managed infrastructure
+        if: ${{ inputs.operation == 'recreate' }}
+        working-directory: infra/terraform/environments/aws-k8s
+        run: terraform destroy -input=false -auto-approve
+
       - name: Apply reviewed configuration
         working-directory: infra/terraform/environments/aws-k8s
         run: |
           terraform plan -input=false -out=tfplan
           terraform apply -input=false -auto-approve tfplan
-
-      - name: Set up kubectl
-        uses: azure/setup-kubectl@v4
-        with:
-          version: v1.34.0
 
       - name: Connect to EKS and wait for worker nodes
         run: |
