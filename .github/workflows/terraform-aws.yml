@@ -23,6 +23,9 @@ jobs:
   plan:
     name: Plan AWS infrastructure
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
     steps:
       - name: Require main branch
         run: |
@@ -122,6 +125,89 @@ jobs:
             -backend-config="region=$AWS_REGION" \
             -backend-config="encrypt=true" \
             -backend-config="use_lockfile=true"
+
+      - name: Recover abandoned GitHub Actions state lock
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          lock_key="${TF_STATE_KEY}.tflock"
+          lock_file="$RUNNER_TEMP/terraform-state-lock.json"
+          lock_error="$RUNNER_TEMP/terraform-state-lock-error.txt"
+
+          if ! aws s3api head-object \
+            --bucket "$TF_STATE_BUCKET" \
+            --key "$lock_key" > /dev/null 2>"$lock_error"; then
+            if grep -Eq '404|Not Found|NoSuchKey' "$lock_error"; then
+              echo "No Terraform state lock exists."
+              exit 0
+            fi
+            cat "$lock_error" >&2
+            exit 1
+          fi
+
+          aws s3api get-object \
+            --bucket "$TF_STATE_BUCKET" \
+            --key "$lock_key" \
+            "$lock_file" > /dev/null
+
+          lock_id="$(jq -er '.ID | strings | select(length > 0)' "$lock_file")"
+          lock_owner="$(jq -er '.Who | strings | select(length > 0)' "$lock_file")"
+          lock_created="$(jq -er '.Created | strings | select(length > 0)' "$lock_file")"
+
+          if [[ "$lock_owner" != runner@* ]]; then
+            echo "::error::Terraform lock owner '$lock_owner' is not a GitHub-hosted runner. It will not be removed automatically."
+            exit 1
+          fi
+
+          if ! python - "$lock_created" <<'PY'
+          from datetime import datetime, timedelta, timezone
+          import sys
+
+          created = datetime.fromisoformat(sys.argv[1].replace("Z", "+00:00"))
+          if created.tzinfo is None:
+              raise SystemExit("Terraform lock timestamp has no timezone.")
+          age = datetime.now(timezone.utc) - created.astimezone(timezone.utc)
+          if age < timedelta(minutes=10):
+              print("Terraform lock is less than 10 minutes old; refusing to remove it.")
+              raise SystemExit(1)
+          PY
+          then
+            echo "::error::Terraform lock is not old enough for automatic recovery."
+            exit 1
+          fi
+
+          for status in in_progress queued waiting; do
+            runs_file="$RUNNER_TEMP/terraform-runs-$status.json"
+            gh api \
+              "repos/$GITHUB_REPOSITORY/actions/workflows/terraform-aws.yml/runs?status=$status&per_page=100" \
+              > "$runs_file"
+            if python - "$runs_file" "$GITHUB_RUN_ID" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          document = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          current_run_id = int(sys.argv[2])
+          other_runs = [
+              run["id"]
+              for run in document.get("workflow_runs", [])
+              if run["id"] != current_run_id
+          ]
+          if other_runs:
+              print(f"Other workflow runs are {sys.argv[1].rsplit('-', 1)[-1]}: {other_runs}")
+              raise SystemExit(1)
+          PY
+            then
+              :
+            else
+              echo "::error::Another Terraform workflow is active or queued; refusing to remove the state lock."
+              exit 1
+            fi
+          done
+
+          echo "Removing abandoned GitHub Actions Terraform lock $lock_id (owner: $lock_owner, created: $lock_created)."
+          terraform -chdir=infra/terraform/environments/aws-k8s force-unlock -force "$lock_id"
 
       - name: Validate Terraform
         working-directory: infra/terraform/environments/aws-k8s
