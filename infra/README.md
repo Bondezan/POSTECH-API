@@ -1,10 +1,10 @@
 # Infraestrutura
 
-O Terraform versionado fica em `infra/terraform`. Para a fase 2 local, use `environments/local-kind` e `environments/local-postgres`. Os ambientes existentes de VPC/S3 e a alternativa de AWS (`environments/aws-k8s`) permanecem separados.
+O Terraform da aplicação e da VPC/EKS fica em `infra/terraform`. Os stacks PostgreSQL local e AWS, incluindo a pipeline de banco, ficam no repositório `POSTECH-DB`.
 
 ## Ambiente local: Kind e PostgreSQL
 
-Para a fase 2, `environments/local-kind` cria um cluster Kind chamado `postech-iac`; `environments/local-postgres` conecta a esse kubeconfig e cria o PostgreSQL, seu PVC, Service, namespace e Secrets. O metrics-server é instalado pelo Helm para que o HPA da API receba métricas de CPU. Nenhuma credencial AWS é necessária. O cluster `postech` criado manualmente anteriormente não é importado, modificado nem removido.
+Para a fase 2, `infra/terraform/environments/local-kind` cria um cluster Kind chamado `postech-iac`; `POSTECH-DB/infra/terraform/environments/local-postgres` conecta a esse kubeconfig e cria o PostgreSQL, seu PVC, Service, namespace e Secrets. O metrics-server é instalado pelo Helm para que o HPA da API receba métricas de CPU. Nenhuma credencial AWS é necessária. O cluster `postech` criado manualmente anteriormente não é importado, modificado nem removido.
 
 São dois estados Terraform intencionais: o primeiro cria o cluster e o kubeconfig; o segundo usa o kubeconfig para criar recursos dentro do cluster. Aplique e destrua os stacks nessa ordem. O PostgreSQL fica sob gestão Terraform, enquanto a Application `postech-api-iac` do Argo CD gerencia apenas a API em `k8s/overlays/local-iac`. O cluster antigo `postech` mantém sua Application `postech-api` e overlay `k8s/overlays/kind`.
 
@@ -14,16 +14,17 @@ O metrics-server usa `--kubelet-insecure-tls` por causa dos certificados de kube
 
 ## Executar o ambiente local
 
-Pré-requisitos: Docker Desktop usando Linux containers, Terraform CLI e `kubectl`. Execute os comandos na raiz do repositório, no PowerShell. O provider `tehcyx/kind` cria o cluster usando a biblioteca Kind e a API do Docker; não execute `kind create cluster` manualmente para esse stack. O CLI `kind` é opcional para inspeção.
+Pré-requisitos: Docker Desktop usando Linux containers, Terraform CLI, `kubectl` e os repositórios `POSTECH` e `POSTECH-DB` clonados em pastas irmãs. Execute os comandos na raiz do `POSTECH`, no PowerShell. O provider `tehcyx/kind` cria o cluster usando a biblioteca Kind e a API do Docker; não execute `kind create cluster` manualmente para esse stack. O CLI `kind` é opcional para inspeção.
 
 ```powershell
 $kindDir = "infra/terraform/environments/local-kind"
-$postgresDir = "infra/terraform/environments/local-postgres"
+$postgresDir = "../POSTECH-DB/infra/terraform/environments/local-postgres"
 
 terraform "-chdir=$kindDir" init
 terraform "-chdir=$kindDir" plan
 terraform "-chdir=$kindDir" apply
 $env:KUBECONFIG = terraform "-chdir=$kindDir" output -raw kubeconfig_path
+$env:TF_VAR_kubeconfig_path = $env:KUBECONFIG
 kubectl get nodes
 
 terraform "-chdir=$postgresDir" init
@@ -49,14 +50,15 @@ O destroy do segundo estado apaga o PVC e os dados do PostgreSQL. O destroy do p
 
 ## EKS e PostgreSQL
 
-O ambiente `infra/terraform/environments/aws-k8s` cria:
+O ambiente `infra/terraform/environments/aws-k8s` no `POSTECH` cria a rede da aplicação e o EKS:
 
 - VPC com duas sub-redes públicas e duas privadas, distribuídas entre zonas de disponibilidade.
 - Cluster EKS com um grupo gerenciado de nós EC2. Para evitar o custo recorrente de NAT Gateway no laboratório, os nós ficam nas sub-redes públicas e recebem IP público; o endpoint público da API EKS é restrito ao CIDR informado em `terraform.tfvars`.
-- RDS PostgreSQL privado, acessível na porta 5432 apenas pelo security group do cluster EKS. A senha master é gerenciada pelo RDS e armazenada no Secrets Manager.
 - Tags de sub-rede para descoberta de load balancers do Kubernetes.
 
-Essa configuração é para laboratório, não produção. O banco não tem Multi-AZ e `skip_final_snapshot = true`, então destruir o ambiente apaga os dados. Os nós EC2 são públicos, embora o RDS permaneça em sub-redes privadas. Para produção, use nós privados, NAT ou endpoints VPC, backup final, proteção contra exclusão, políticas IAM revisadas e acesso privado ou fortemente restrito ao endpoint EKS.
+O stack `POSTECH-DB/infra/terraform/environments/aws-postgres` cria o RDS em subnets privadas da VPC existente e permite PostgreSQL somente pelo security group do EKS. A senha master é gerenciada pelo RDS no Secrets Manager. O RDS retém backups automáticos por 7 dias e cria um snapshot final ao ser destruído. A pipeline PostgreSQL é independente: ela não é iniciada pela pipeline do `POSTECH`.
+
+Esse ambiente é de laboratório: o RDS não tem Multi-AZ e um novo ciclo de `destroy`/`apply` cria um banco vazio. Snapshots e backups só sobrevivem enquanto a conta AWS e os recursos de backup não forem apagados; um reset diário da conta também pode removê-los. Os nós EC2 são públicos, embora o RDS permaneça em sub-redes privadas. Para produção, use nós privados, NAT ou endpoints VPC, proteção contra exclusão, políticas IAM revisadas e acesso privado ou fortemente restrito ao endpoint EKS.
 
 ## Pré-requisitos e criação
 
@@ -88,26 +90,26 @@ terraform plan
 
 O diretório Terraform local e o workflow compartilham o mesmo state S3; não execute `plan`/`apply` concorrentes. Revise o plano e os preços da região antes de executar `terraform apply`. Não faça `apply` sem entender os custos e confirmar a conta AWS selecionada. EKS cobra pelo plano de controle por hora; também há custos para EC2, armazenamento dos nós, RDS, armazenamento/backups, endereços IPv4 públicos e Secrets Manager. Não há NAT Gateway neste ambiente para reduzir custos, mas os recursos ainda geram cobrança enquanto existirem.
 
-Após a criação, use o comando exibido em `terraform output -raw configure_kubectl`, depois valide com `kubectl get nodes`. O Terraform apenas cria EKS e RDS; não instala Argo CD nem configura a aplicação para o banco automaticamente.
+Após o provisionamento, use o comando exibido em `terraform output -raw configure_kubectl`, depois valide com `kubectl get nodes`. O Terraform desse repositório cria apenas VPC/EKS. A pipeline do `POSTECH-DB` gerencia o RDS separadamente; execute-a manualmente depois que a VPC e o EKS existirem.
 
 ## Conectar a API ao RDS
 
-No fluxo AWS Academy descrito abaixo, a opção `apply` busca as saídas do RDS, cria o Kubernetes Secret e aplica os manifestos AWS diretamente ao EKS. Para isso, cadastre também o secret `POSTECH_DEMO_PASSWORD` e torne a imagem GHCR pública. A URL do Swagger aparece no resumo do job.
+No fluxo AWS Academy, a operação `deploy` do workflow `Terraform AWS (EKS and API)` espera que o RDS já exista. Ela cria o Kubernetes Secret e aplica os manifestos AWS ao EKS. Para isso, cadastre também o secret `POSTECH_DEMO_PASSWORD` e torne a imagem GHCR pública. A URL do Swagger aparece no resumo do job.
 
 Os passos manuais seguintes são uma alternativa se preferir configurar o cluster localmente; nesse caso, execute-os no diretório `infra/terraform/environments/aws-k8s`, após criar a infraestrutura e configurar `kubectl` para o EKS:
 
 1. Obtenha o endpoint e o usuário do banco:
 
 	```powershell
-	$dbHost = terraform output -raw database_address
-	$dbUser = terraform output -raw database_username
+	$dbHost = aws rds describe-db-instances --db-instance-identifier postech-dev-postgres --query 'DBInstances[0].Endpoint.Address' --output text
+	$dbUser = aws rds describe-db-instances --db-instance-identifier postech-dev-postgres --query 'DBInstances[0].MasterUsername' --output text
 	```
 
 2. Substitua os dois valores `REPLACE_WITH_...` em `k8s/overlays/aws/rds-config-patch.yaml` por `$dbHost` e `$dbUser`. O endpoint não é uma credencial, mas use o overlay AWS somente no cluster EKS.
 3. Crie o namespace e o Secret da aplicação a partir do secret master criado pelo RDS. A senha é lida em memória e não deve ser impressa, commitada ou colocada no ConfigMap:
 
 	```powershell
-	$secretArn = terraform output -raw database_master_secret_arn
+	$secretArn = aws rds describe-db-instances --db-instance-identifier postech-dev-postgres --query 'DBInstances[0].MasterUserSecret.SecretArn' --output text
 	$rdsCredentials = aws secretsmanager get-secret-value --secret-id $secretArn --query SecretString --output text | ConvertFrom-Json
 	$djangoSecret = python -c "from django.core.management.utils import get_random_secret_key; print(get_random_secret_key())"
 	$webhookToken = python -c "import secrets; print(secrets.token_urlsafe(32))"
@@ -125,13 +127,13 @@ Os passos manuais seguintes são uma alternativa se preferir configurar o cluste
 4. Se Argo CD ainda não estiver instalado no EKS, instale-o conforme o procedimento da documentação oficial. Depois aplique `kubectl apply -f k8s/argocd/application-aws.yaml` para apontar a Application `postech-api` para `k8s/overlays/aws`.
 5. Commit e envie o overlay AWS já preenchido para `main`; Argo CD sincroniza Deployment e ConfigMap. Verifique com `kubectl get pods,hpa -n postech` e `kubectl logs deployment/postech-api -n postech`.
 
-O PostgreSQL local é gerenciado por `environments/local-postgres`, não pelo overlay Kustomize. O overlay `kind` configura apenas a API para `DB_HOST=postech-db`. O overlay `aws` usa somente a API e o ConfigMap apontando para RDS, sem criar um banco dentro do EKS. Não mantenha os overlays Kind e AWS ativos na mesma Application ao mesmo tempo: ambos gerenciam os mesmos recursos `postech-api`.
+O PostgreSQL local é gerenciado por `POSTECH-DB/infra/terraform/environments/local-postgres`, não pelo overlay Kustomize. O overlay `kind` configura apenas a API para `DB_HOST=postech-db`. O overlay `aws` usa somente a API e o ConfigMap apontando para RDS, sem criar um banco dentro do EKS. Não mantenha os overlays Kind e AWS ativos na mesma Application ao mesmo tempo: ambos gerenciam os mesmos recursos `postech-api`.
 
 A senha do RDS gerenciada pelo Secrets Manager é copiada para um Kubernetes Secret nesta configuração manual; rotação no Secrets Manager exige atualizar esse Secret e reiniciar os pods. Para produção, prefira External Secrets Operator ou Secrets Store CSI Driver com IAM Roles for Service Accounts/Pod Identity.
 
-Para remover o laboratório, execute `terraform destroy` no mesmo diretório depois de confirmar a conta e a região. Como o snapshot final está desabilitado, isso remove o banco e seus dados.
+Para remover manualmente o laboratório, destrua primeiro o PostgreSQL pelo workflow `Terraform PostgreSQL` no repositório `POSTECH-DB`, depois execute `terraform destroy` no diretório EKS. O destroy do banco cria snapshot final e mantém os backups automáticos pelo período configurado, desde que a conta AWS continue disponível.
 
-O deploy Kubernetes local continua documentado no README principal e usa Kind. O workflow normal de CI/CD não acessa a AWS: ele publica a imagem no GHCR e atualiza os overlays GitOps. Para o AWS Academy, o workflow manual `.github/workflows/terraform-aws.yml` usa as credenciais temporárias do laboratório armazenadas como GitHub Actions Secrets. Ele cria o bucket S3 do state se necessário e depois executa `plan`; `apply` requer aprovação no environment `aws-lab`.
+O deploy Kubernetes local continua documentado no README principal e usa Kind. O workflow normal de CI/CD não acessa a AWS: ele publica a imagem no GHCR e atualiza os overlays GitOps. Para o AWS Academy, o workflow manual `.github/workflows/terraform-aws.yml` no `POSTECH` usa as credenciais temporárias do laboratório. O workflow `Terraform PostgreSQL` no `POSTECH-DB` usa as mesmas credenciais e o mesmo bucket S3, mas um state independente.
 
 ### Terraform AWS no AWS Academy
 
@@ -157,10 +159,14 @@ Como o reset do AWS Academy apaga também IAM, S3 e state, não há uma role OID
    | `POSTECH_DEMO_PASSWORD` | Senha aleatória forte, com pelo menos 24 caracteres, para as contas descartáveis de demonstração |
 
    O workflow aceita esses valores como secrets; não é necessário cadastrá-los em Variables. `AWS_ACCOUNT_ID` é uma proteção contra executar com as credenciais da conta errada. Ao mudar de conta, atualize-o junto com os três secrets de credenciais. O CIDR restringe o endpoint público do EKS; use somente IPs confiáveis, nunca `0.0.0.0/0`.
-4. Em **Settings → Environments**, crie `aws-lab` e configure reviewers obrigatórios. Esse ambiente protege a etapa `apply`.
+   Cadastre `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_ACCOUNT_ID` e `AWS_REGION` também como secrets do repositório `POSTECH-DB`. As pipelines não iniciam umas às outras. Como `POSTECH-DB` é público, o CI usa `github.token` para consultar o repositório; não é necessário configurar um token adicional.
+4. Em **Settings → Environments**, crie `aws-lab` nos dois repositórios e configure reviewers obrigatórios.
 5. Publique a imagem do container em **GitHub → Packages → `postech` → Package settings → Change visibility → Public**. O cluster precisa baixar a imagem anonimamente; o workflow verifica isso antes de aplicar os manifestos.
-6. Vá a **Actions → Terraform AWS (EKS + RDS) → Run workflow**, escolha `plan` e branch `main`. O workflow verifica as credenciais, cria o bucket S3 do state se necessário e executa o plano. Confira os recursos e custos antes de iniciar outra execução com `apply`. Após aprovação no environment `aws-lab`, o `apply` provisiona/atualiza a infraestrutura, conecta ao EKS, cria o Secret da aplicação a partir do RDS e aplica os manifestos, inclusive um Service `LoadBalancer` público.
-7. Para apagar e recriar manualmente o laboratório, escolha `recreate` e preencha `confirm_recreate` com `DESTROY`. Essa opção remove o namespace da aplicação, destrói os recursos gerenciados pelo Terraform e recria a infraestrutura e a aplicação; se o RDS `postech-dev-postgres` existir fora do state, o workflow o importa antes da destruição. **O banco e seus dados são apagados sem snapshot final**, haverá indisponibilidade e custos durante a recriação. O bucket S3 e o state remoto são preservados. Use essa opção somente com dados descartáveis e depois de conferir a conta/região; a aprovação no environment `aws-lab` continua obrigatória.
+6. Para criar um ambiente após o reset diário, execute manualmente e nessa ordem:
+   1. No `POSTECH`, **Actions → Terraform AWS (EKS and API) → Run workflow → `provision`**. Isso cria VPC/EKS, sem acessar ou iniciar a pipeline do banco.
+   2. No `POSTECH-DB`, **Actions → Terraform PostgreSQL → Run workflow → `plan`** e, após revisar, execute `apply`. Essa pipeline cria o RDS na VPC/EKS existentes.
+   3. No `POSTECH`, execute **Terraform AWS (EKS and API) → `deploy`**. Isso configura o Secret e publica a API no EKS.
+7. Para recriar uma infraestrutura que ainda existe, execute primeiro `destroy` em **Terraform PostgreSQL**; depois `recreate` em **Terraform AWS (EKS and API)** com `confirm_recreate=DESTROY`; por fim, execute `apply` em **Terraform PostgreSQL** e `deploy` em **Terraform AWS (EKS and API)**. `recreate` não destrói nem cria o RDS. **Os dados anteriores não são restaurados**; snapshots podem desaparecer no reset diário do AWS Academy. Use essa operação somente para dados descartáveis.
 
 O workflow gera uma URL HTTP temporária para `/api/docs/` no resumo do job. O AWS cloud provider provisiona um Classic Load Balancer; enquanto ele existir, pode gerar cobranças. A aplicação está deliberadamente sem TLS para a demonstração: todo o tráfego, inclusive senhas de login e tokens JWT, pode ser observado na rede. Use somente dados e senhas descartáveis, nunca dados reais. O secret `POSTECH_DEMO_PASSWORD` é aplicado às contas seed (`atendente`, `mecanico`, `estoquista`, `admin` e `cliente`); mantenha-o aleatório e nunca o reutilize. O comando de seed não registra mais essa senha nos logs.
 

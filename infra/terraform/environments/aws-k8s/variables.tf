@@ -62,21 +62,3 @@ variable "node_max_size" {
   type        = number
   default     = 2
 }
-
-variable "database_instance_class" {
-  description = "RDS instance class for the non-production PostgreSQL database."
-  type        = string
-  default     = "db.t4g.micro"
-}
-
-variable "database_name" {
-  description = "Initial PostgreSQL database name."
-  type        = string
-  default     = "postech"
-}
-
-variable "database_username" {
-  description = "Master username managed by RDS. Its password is stored by Secrets Manager."
-  type        = string
-  default     = "postech_admin"
-}

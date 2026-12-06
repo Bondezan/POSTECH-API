@@ -65,8 +65,8 @@ fala com banco e e-mail só pelas portas, que os adaptadores implementam.
 
 ```mermaid
 flowchart TB
-    tf[Terraform] -->|local-kind| kind
-    tf -->|local-postgres| ns
+    tf[Terraform] -->|POSTECH: local-kind| kind
+    tfdb[POSTECH-DB: local-postgres] --> ns
 
     subgraph kind[Cluster Kind postech-iac]
         subgraph ns[Namespace postech]
@@ -81,9 +81,10 @@ flowchart TB
     end
 ```
 
-O Terraform cria o cluster, o namespace, o Secret, o PostgreSQL e o metrics-server. O Argo CD aplica os
-manifestos da API (Deployment, Service, ConfigMap e HPA) a partir de `k8s/overlays/local-iac`. Na AWS o
-equivalente fica em `infra/terraform/environments/aws-k8s`, com EKS e RDS.
+O Terraform do `POSTECH` cria o cluster Kind. O repositório `POSTECH-DB` cria o namespace, o Secret, o
+PostgreSQL e o metrics-server. O Argo CD aplica os manifestos da API (Deployment, Service, ConfigMap e HPA)
+a partir de `k8s/overlays/local-iac`. Na AWS, `infra/terraform/environments/aws-k8s` cria a VPC e o EKS;
+o Terraform e a pipeline do `POSTECH-DB` provisionam o RDS privado, seu acesso de rede e os backups.
 
 ### Fluxo de deploy
 
@@ -606,25 +607,27 @@ resultado no SonarCloud.
 
 ## Deploy local com Terraform, Kind e Argo CD
 
-O Terraform cria um cluster Kind novo (`postech-iac`) e, em um segundo estado, o namespace, Secret,
+O Terraform cria um cluster Kind novo (`postech-iac`) e, em um segundo estado no repositório
+`POSTECH-DB`, o namespace, Secret,
 PostgreSQL StatefulSet, PVC, Service e metrics-server. O Argo CD sincroniza apenas a API a partir de
 `k8s/overlays/local-iac`; assim, Terraform é o único responsável pelo banco. O cluster `postech`
 criado manualmente anteriormente continua usando `k8s/overlays/kind` e não é alterado por esse fluxo.
 
-Pré-requisitos: Docker Desktop com Linux containers, Terraform CLI, `kubectl` e acesso ao
-repositório GitHub. Depois de enviar as alterações para `main`, aguarde **Publish Image and Update
+Pré-requisitos: Docker Desktop com Linux containers, Terraform CLI, `kubectl` e os repositórios
+`POSTECH` e `POSTECH-DB` clonados em pastas irmãs. Depois de enviar as alterações para `main`, aguarde **Publish Image and Update
 GitOps** e torne `ghcr.io/gordgabriel/postech` público para o cluster poder baixar a imagem.
 
 No PowerShell, na raiz do repositório:
 
 ```powershell
 $kindDir = "infra/terraform/environments/local-kind"
-$postgresDir = "infra/terraform/environments/local-postgres"
+$postgresDir = "../POSTECH-DB/infra/terraform/environments/local-postgres"
 
 terraform "-chdir=$kindDir" init
 terraform "-chdir=$kindDir" plan
 terraform "-chdir=$kindDir" apply
 $env:KUBECONFIG = terraform "-chdir=$kindDir" output -raw kubeconfig_path
+$env:TF_VAR_kubeconfig_path = $env:KUBECONFIG
 
 terraform "-chdir=$postgresDir" init
 terraform "-chdir=$postgresDir" plan

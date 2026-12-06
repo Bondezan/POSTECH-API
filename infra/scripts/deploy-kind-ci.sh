@@ -5,7 +5,7 @@ set -euo pipefail
 
 IMAGE="${1:?informe a imagem, ex.: postech-api:abc123}"
 KIND_DIR=infra/terraform/environments/local-kind
-DB_DIR=infra/terraform/environments/local-postgres
+DB_DIR="${POSTECH_DB_TERRAFORM_DIR:-../POSTECH-DB/infra/terraform/environments/local-postgres}"
 NODE=postech-iac-control-plane
 PORT=18000
 
@@ -17,6 +17,7 @@ export KUBECONFIG
 kubectl get nodes
 
 echo "== Banco de dados (Terraform local-postgres)"
+export TF_VAR_kubeconfig_path="$KUBECONFIG"
 terraform -chdir="$DB_DIR" init -input=false
 terraform -chdir="$DB_DIR" apply -auto-approve -input=false
 kubectl rollout status statefulset/postech-db -n postech --timeout=180s
