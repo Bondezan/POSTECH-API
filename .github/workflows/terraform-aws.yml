@@ -1,19 +1,20 @@
-name: Terraform AWS (EKS + RDS)
+name: Terraform AWS (EKS and API)
 
 on:
   workflow_dispatch:
     inputs:
       operation:
-        description: "Plan only, or plan and apply after environment approval"
+        description: "Plan infrastructure, provision EKS, deploy the API, or recreate EKS"
         required: true
         type: choice
         options:
           - plan
-          - apply
+          - provision
+          - deploy
           - recreate
         default: plan
       confirm_recreate:
-        description: "For recreate only, type DESTROY to confirm deleting the AWS resources and RDS data"
+        description: "For recreate only, type DESTROY to confirm deleting and recreating VPC/EKS"
         required: false
         type: string
         default: "NO"
@@ -63,8 +64,11 @@ jobs:
           test -n "$AWS_SECRET_ACCESS_KEY"
           test -n "$AWS_SESSION_TOKEN"
           test -n "$EKS_ADMIN_CIDR_JSON"
-          test -n "$POSTECH_DEMO_PASSWORD"
-          if [ "${#POSTECH_DEMO_PASSWORD}" -lt 24 ]; then
+          if [ "$OPERATION" = "deploy" ] && [ -z "$POSTECH_DEMO_PASSWORD" ]; then
+            echo "::error::POSTECH_DEMO_PASSWORD is required for API deployment."
+            exit 1
+          fi
+          if [ "$OPERATION" = "deploy" ] && [ "${#POSTECH_DEMO_PASSWORD}" -lt 24 ]; then
             echo "::error::POSTECH_DEMO_PASSWORD must contain at least 24 characters."
             exit 1
           fi
@@ -221,6 +225,27 @@ jobs:
           echo "Removing abandoned GitHub Actions Terraform lock $lock_id (owner: $lock_owner, created: $lock_created)."
           terraform -chdir=infra/terraform/environments/aws-k8s force-unlock -force "$lock_id"
 
+      - name: Require explicit legacy database teardown
+        working-directory: infra/terraform/environments/aws-k8s
+        env:
+          OPERATION: ${{ inputs.operation }}
+        run: |
+          set -euo pipefail
+          state_list_error="$RUNNER_TEMP/terraform-state-list-error.txt"
+          if state_resources="$(terraform state list 2>"$state_list_error")"; then
+            :
+          elif grep -qi "No state file was found" "$state_list_error"; then
+            state_resources=""
+          else
+            cat "$state_list_error" >&2
+            exit 1
+          fi
+          legacy_database_resources="$(grep -E '^aws_(db_instance|db_subnet_group|security_group)\.(main|database)$' <<< "$state_resources" || true)"
+          if [ -n "$legacy_database_resources" ] && [ "$OPERATION" != "recreate" ]; then
+            echo "::error::This state still owns the legacy RDS resources. Run operation=recreate with confirm_recreate=DESTROY once to migrate to POSTECH-DB. This destroys the legacy database and creates a fresh one."
+            exit 1
+          fi
+
       - name: Validate Terraform
         working-directory: infra/terraform/environments/aws-k8s
         run: |
@@ -232,8 +257,8 @@ jobs:
         run: terraform plan -input=false -no-color
 
   apply:
-    name: Apply AWS infrastructure
-    if: ${{ inputs.operation == 'apply' || inputs.operation == 'recreate' }}
+    name: Provision EKS or deploy API
+    if: ${{ inputs.operation == 'provision' || inputs.operation == 'deploy' || inputs.operation == 'recreate' }}
     needs: plan
     runs-on: ubuntu-latest
     environment: aws-lab
@@ -248,6 +273,8 @@ jobs:
           AWS_REGION: ${{ secrets.AWS_REGION }}
           EXPECTED_AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
           EKS_ADMIN_CIDR_JSON: ${{ secrets.EKS_ADMIN_CIDR_JSON }}
+          POSTECH_DEMO_PASSWORD: ${{ secrets.POSTECH_DEMO_PASSWORD }}
+          OPERATION: ${{ inputs.operation }}
         run: |
           set -euo pipefail
           test -n "$EXPECTED_AWS_ACCOUNT_ID"
@@ -256,6 +283,10 @@ jobs:
           test -n "$AWS_SECRET_ACCESS_KEY"
           test -n "$AWS_SESSION_TOKEN"
           test -n "$EKS_ADMIN_CIDR_JSON"
+          if [ "$OPERATION" = "deploy" ] && [ "${#POSTECH_DEMO_PASSWORD}" -lt 24 ]; then
+            echo "::error::POSTECH_DEMO_PASSWORD must contain at least 24 characters."
+            exit 1
+          fi
           jq -e 'type == "array" and length > 0 and all(.[]; type == "string" and test("^([0-9]{1,3}\\.){3}[0-9]{1,3}/([0-9]|[12][0-9]|3[0-2])$") and . != "0.0.0.0/0")' \
             <<< "$EKS_ADMIN_CIDR_JSON" > /dev/null
           echo "AWS_REGION=$AWS_REGION" >> "$GITHUB_ENV"
@@ -327,6 +358,40 @@ jobs:
             -backend-config="encrypt=true" \
             -backend-config="use_lockfile=true"
 
+      - name: Require separated PostgreSQL teardown before EKS recreation
+        if: ${{ inputs.operation == 'recreate' }}
+        working-directory: infra/terraform/environments/aws-k8s
+        run: |
+          set -euo pipefail
+          state_list_error="$RUNNER_TEMP/terraform-state-list-error.txt"
+          if state_resources="$(terraform state list 2>"$state_list_error")"; then
+            :
+          elif grep -qi "No state file was found" "$state_list_error"; then
+            state_resources=""
+          else
+            cat "$state_list_error" >&2
+            exit 1
+          fi
+
+          legacy_database="$(grep -Fx 'aws_db_instance.main' <<< "$state_resources" || true)"
+          rds_error="$RUNNER_TEMP/rds-describe-error.txt"
+          if aws rds describe-db-instances \
+            --region "$AWS_REGION" \
+            --db-instance-identifier postech-dev-postgres \
+            --query 'DBInstances[0].DBInstanceIdentifier' \
+            --output text >/dev/null 2>"$rds_error"; then
+            if [ -z "$legacy_database" ]; then
+              echo "::error::PostgreSQL is managed independently. Run Terraform PostgreSQL → destroy in POSTECH-DB, then retry this operation."
+              exit 1
+            fi
+            echo "Legacy RDS is still in the old EKS Terraform state and will be removed by this one-time migration."
+          elif grep -q 'DBInstanceNotFound' "$rds_error"; then
+            echo "No PostgreSQL instance remains in AWS."
+          else
+            cat "$rds_error" >&2
+            exit 1
+          fi
+
       - name: Set up kubectl
         uses: azure/setup-kubectl@v4
         with:
@@ -361,38 +426,13 @@ jobs:
             exit 1
           fi
 
-      - name: Import existing RDS instance before destructive recreation
-        if: ${{ inputs.operation == 'recreate' }}
-        working-directory: infra/terraform/environments/aws-k8s
-        run: |
-          set -euo pipefail
-          db_identifier="postech-dev-postgres"
-          if terraform state list | grep -Fxq 'aws_db_instance.main'; then
-            echo "RDS instance is already tracked by Terraform."
-            exit 0
-          fi
-
-          db_error="$RUNNER_TEMP/rds-describe-error.txt"
-          if aws rds describe-db-instances \
-            --region "$AWS_REGION" \
-            --db-instance-identifier "$db_identifier" \
-            --query 'DBInstances[0].DBInstanceIdentifier' \
-            --output text >/dev/null 2>"$db_error"; then
-            echo "Importing existing RDS instance $db_identifier so Terraform can delete it."
-            terraform import -input=false aws_db_instance.main "$db_identifier"
-          elif grep -q 'DBInstanceNotFound' "$db_error"; then
-            echo "RDS instance $db_identifier does not exist; skipping import."
-          else
-            cat "$db_error" >&2
-            exit 1
-          fi
-
       - name: Destroy existing Terraform-managed infrastructure
         if: ${{ inputs.operation == 'recreate' }}
         working-directory: infra/terraform/environments/aws-k8s
         run: terraform destroy -input=false -auto-approve
 
-      - name: Apply reviewed configuration
+      - name: Apply VPC and EKS configuration
+        if: ${{ inputs.operation == 'provision' || inputs.operation == 'recreate' }}
         working-directory: infra/terraform/environments/aws-k8s
         run: |
           terraform plan -input=false -out=tfplan
@@ -411,13 +451,30 @@ jobs:
           kubectl wait --for=condition=Ready nodes --all --timeout=10m
 
       - name: Prepare database configuration and application secrets
+        if: ${{ inputs.operation == 'deploy' }}
         env:
           POSTECH_DEMO_PASSWORD: ${{ secrets.POSTECH_DEMO_PASSWORD }}
         run: |
           set -euo pipefail
-          export POSTECH_DB_HOST="$(terraform -chdir=infra/terraform/environments/aws-k8s output -raw database_address)"
-          export POSTECH_DB_USER="$(terraform -chdir=infra/terraform/environments/aws-k8s output -raw database_username)"
-          secret_arn="$(terraform -chdir=infra/terraform/environments/aws-k8s output -raw database_master_secret_arn)"
+          export POSTECH_DB_HOST="$(aws rds describe-db-instances \
+            --region "$AWS_REGION" \
+            --db-instance-identifier postech-dev-postgres \
+            --query 'DBInstances[0].Endpoint.Address' \
+            --output text)"
+          export POSTECH_DB_USER="$(aws rds describe-db-instances \
+            --region "$AWS_REGION" \
+            --db-instance-identifier postech-dev-postgres \
+            --query 'DBInstances[0].MasterUsername' \
+            --output text)"
+          secret_arn="$(aws rds describe-db-instances \
+            --region "$AWS_REGION" \
+            --db-instance-identifier postech-dev-postgres \
+            --query 'DBInstances[0].MasterUserSecret.SecretArn' \
+            --output text)"
+          if [ -z "$secret_arn" ] || [ "$secret_arn" = "None" ]; then
+            echo "::error::RDS did not return a managed master secret ARN."
+            exit 1
+          fi
           export POSTECH_DB_PASSWORD="$(aws secretsmanager get-secret-value \
             --secret-id "$secret_arn" \
             --query SecretString \
@@ -443,6 +500,7 @@ jobs:
           echo "POSTECH_WEBHOOK_TOKEN=$POSTECH_WEBHOOK_TOKEN" >> "$GITHUB_ENV"
 
       - name: Create namespace and Kubernetes secret
+        if: ${{ inputs.operation == 'deploy' }}
         env:
           POSTECH_DEMO_PASSWORD: ${{ secrets.POSTECH_DEMO_PASSWORD }}
         run: |
@@ -480,6 +538,7 @@ jobs:
           kubectl apply -f "$secret_file"
 
       - name: Check that the GHCR image is publicly pullable
+        if: ${{ inputs.operation == 'deploy' }}
         run: |
           set -euo pipefail
           image_tag="$(sed -n 's/^    newTag: //p' k8s/overlays/aws/kustomization.yaml)"
@@ -490,6 +549,7 @@ jobs:
           fi
 
       - name: Render RDS endpoint and apply AWS manifests
+        if: ${{ inputs.operation == 'deploy' }}
         run: |
           set -euo pipefail
           python - <<'PY'
@@ -513,6 +573,7 @@ jobs:
           kubectl rollout status deployment/postech-api -n postech --timeout=10m
 
       - name: Verify API health and publish URL
+        if: ${{ inputs.operation == 'deploy' }}
         run: |
           set -euo pipefail
           health_response_file="$RUNNER_TEMP/api-health-response.json"
