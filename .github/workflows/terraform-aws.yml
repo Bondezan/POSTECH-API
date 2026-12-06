@@ -512,26 +512,40 @@ jobs:
           kubectl rollout restart deployment/postech-api -n postech
           kubectl rollout status deployment/postech-api -n postech --timeout=10m
 
-      - name: Publish API URL
+      - name: Verify API health and publish URL
         run: |
           set -euo pipefail
+          health_response_file="$RUNNER_TEMP/api-health-response.json"
           for attempt in $(seq 1 60); do
             hostname="$(kubectl get service postech-api -n postech -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')"
             address="$(kubectl get service postech-api -n postech -o jsonpath='{.status.loadBalancer.ingress[0].ip}')"
             endpoint="${hostname:-$address}"
             if [ -n "$endpoint" ]; then
-              url="http://$endpoint:8000/api/docs/"
-              {
-                echo "## Public API endpoint"
-                echo ""
-                echo "- Swagger UI (HTTP, demo only): $url"
-              } >> "$GITHUB_STEP_SUMMARY"
-              echo "Public API endpoint: $url"
-              exit 0
+              health_url="http://$endpoint:8000/api/health/"
+              health_status="$(curl --silent --show-error --max-time 5 \
+                --output "$health_response_file" \
+                --write-out '%{http_code}' \
+                "$health_url" || true)"
+              if [ "$health_status" = "200" ]; then
+                docs_url="http://$endpoint:8000/api/docs/"
+                health_body="$(< "$health_response_file")"
+                echo "API health check passed: HTTP $health_status"
+                echo "API health check response: $health_body"
+                echo "API health check URL: $health_url"
+                {
+                  echo "## Public API endpoint"
+                  echo ""
+                  echo "- Health check: HTTP $health_status, response: \`$health_body\` ($health_url)"
+                  echo "- Swagger UI (HTTP, demo only): $docs_url"
+                } >> "$GITHUB_STEP_SUMMARY"
+                echo "Swagger UI: $docs_url"
+                exit 0
+              fi
+              echo "API health check attempt $attempt returned HTTP ${health_status:-no response}; retrying."
             fi
-            sleep 10
+            sleep 5
           done
-          echo "::error::The Service did not receive a public load balancer address within 10 minutes."
+          echo "::error::The API did not become healthy through its public load balancer within 10 minutes."
           kubectl describe service postech-api -n postech
           exit 1
 
